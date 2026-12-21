@@ -75,6 +75,9 @@ struct OpenPopup {
     key: SharedString,
     field: Bounds<Pixels>,
     owner_origin: Point<Pixels>,
+    /// A popup anchored to its field (Wayland, see [`popup_kind`]), with the owner's keys handed to it ([`owner_keys`]).
+    anchored: bool,
+    _keys: Option<Subscription>,
 }
 
 /// The open popup (one at a time), and which field closed one last: a click on the field that
@@ -143,6 +146,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
         (base.px_3().rounded(theme::RADIUS_SM).bg(p.hover).border_1().border_color(p.border).hover(|s| s.border_color(p.text_tertiary)), L::ChevronsUpDown)
     };
     let key_seen = key.clone();
+    let key_press = key.clone();
     field
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.into()))
         .child(Icon::new(chevron).size(px(14.)).text_color(p.text_secondary))
@@ -154,7 +158,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
                         close_open(cx);
                     }
                 },
-                |_, _, _, _| {},
+                move |_, _, window, _| close_on_press(key_press, window),
             )
             .absolute()
             .top_0()
@@ -251,6 +255,74 @@ fn nearest_enabled(shown: &[usize], choices: &[Choice], target: usize, forward: 
     }
 }
 
+/// Whether the windows are on Wayland (and not on X11, which is also where a window that could not be drawn on Wayland ends up).
+#[cfg(target_os = "linux")]
+fn on_wayland(env: &GraphicalEnvironment) -> bool {
+    env.wayland_display.as_ref().is_some_and(|d| !d.is_empty())
+}
+
+/// The kind of window the list opens in. A Wayland program cannot place a window of its own, so the pop-up window went where the
+/// compositor puts any new window: Hyprland tiled it beside the app, which moved the app's window, and a field that moves closes its
+/// list ([`anchor_moved`]), so the list was gone the moment it opened (issue 2). On Wayland the list is a popup anchored to its
+/// field instead: the compositor puts it under the field, or over it where there is no room below. X11 has no such popups and
+/// keeps the window, which it does place where it is asked to.
+#[cfg(target_os = "linux")]
+fn popup_kind(owner: AnyWindowHandle, field: Bounds<Pixels>, cx: &App) -> WindowKind {
+    use gpui_kit::popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions};
+    if !cx.graphical_environment().is_some_and(|env| on_wayland(&env)) {
+        return WindowKind::PopUp;
+    }
+    WindowKind::AnchoredPopup(PopupOptions {
+        parent: owner,
+        anchor_rect: field,
+        anchor: PopupAnchor::BottomLeft,
+        gravity: PopupGravity::BottomRight,
+        constraint_adjustment: PopupConstraintAdjustment::SLIDE_X | PopupConstraintAdjustment::FLIP_Y,
+        offset: point(px(0.), px(4.)),
+        // like a menu: the compositor ends it on a press in another program, and gives it the keyboard where it does that
+        grab: true,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn popup_kind(_owner: AnyWindowHandle, _field: Bounds<Pixels>, _cx: &App) -> WindowKind {
+    WindowKind::PopUp
+}
+
+/// An anchored popup is not a window that takes the keyboard: Hyprland goes on sending the keys to the window the list belongs to
+/// (other compositors give them to the popup, and nothing comes here). While the list is open its window hands them over: the
+/// arrows, Enter and Esc work as they do in a list that has the keyboard.
+fn owner_keys(owner: AnyWindowHandle, list: WindowHandle<SelectView>, cx: &mut App) -> Subscription {
+    cx.intercept_keystrokes(move |ev, window, cx| {
+        if window.window_handle() != owner {
+            return;
+        }
+        let ev = KeyDownEvent { keystroke: ev.keystroke.clone(), is_held: false, prefer_character_input: false };
+        cx.stop_propagation();
+        cx.defer(move |cx| {
+            let _ = list.update(cx, |view, _, cx| view.on_key(&ev, cx));
+        });
+    })
+}
+
+/// A press anywhere in the window closes its open anchored list: such a popup never becomes the active window, so it is never told
+/// that it stopped being it (how the pop-up window closes on a click elsewhere), and the compositor ends it only on a press in
+/// another program. The press may be on the field itself, which must not open the list again (see [`Host`]).
+#[cfg(target_os = "linux")]
+fn close_on_press(key: SharedString, window: &mut Window) {
+    let owner = window.window_handle();
+    window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+        let open = cx.try_global::<Host>().and_then(|h| h.open.as_ref()).is_some_and(|p| p.anchored && p.owner == owner && p.key == key);
+        if phase == DispatchPhase::Capture && open {
+            cx.default_global::<Host>().closed = Some((key.clone(), Instant::now()));
+            close_open(cx);
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn close_on_press(_key: SharedString, _window: &mut Window) {}
+
 fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: &mut Window, cx: &mut App) {
     if choices.is_empty() {
         return;
@@ -287,13 +359,15 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         crate::settings::ThemePref::System => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
     };
     let main = window.window_handle();
+    let kind = popup_kind(main, field, cx);
+    let anchored = matches!(kind, WindowKind::AnchoredPopup(_));
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
         display_id: crate::theme::popup_display(window, cx),
         titlebar: None,
         focus: true,
         show: true,
-        kind: WindowKind::PopUp,
+        kind,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -317,12 +391,15 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         Ok(h) => {
             // the app window keeps its active look while the popup has the keyboard
             gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+            let keys = anchored.then(|| owner_keys(main, h, cx));
             cx.default_global::<Host>().open = Some(OpenPopup {
                 window: h.into(),
                 owner: main,
                 key,
                 field,
                 owner_origin: win.origin,
+                anchored,
+                _keys: keys,
             });
         }
         Err(e) => log::warn!("select popup: {e:#}"),
@@ -376,6 +453,14 @@ impl SelectView {
         let shown: Vec<usize> = (0..choices.len()).collect();
         let hl = initial_hl(&shown, &choices);
         let focus = cx.focus_handle();
+        // closed from outside (the compositor ends an anchored popup on a press in another program): no longer the open one, or the
+        // owner's keys would go on to a list that is gone
+        let me = window.window_handle();
+        let gone = cx.on_release(move |_, cx| {
+            if cx.try_global::<Host>().and_then(|h| h.open.as_ref()).is_some_and(|p| p.window == me) {
+                close_open(cx);
+            }
+        });
         // Settings › Appearance › "Text size": a window of its own does not get the main window's base size, which its texts are given in
         window.set_rem_size(px(crate::settings::text_rem()));
         // (not while a screenshot is being taken: see `fluent_menu::observe_lost`)
@@ -394,6 +479,7 @@ impl SelectView {
             }
             this.dismiss(cx);
         })];
+        subs.push(gone);
         let search = search.then(|| {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ara")));
             subs.push(cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, _, cx| {
@@ -763,5 +849,16 @@ mod tests {
             origin,
         ));
         assert!(anchor_moved(field, field, origin, point(px(140.), px(80.))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_list_is_an_anchored_popup_on_wayland_only() {
+        use gpui_kit::GraphicalEnvironment;
+        let env = |wayland: Option<&str>| GraphicalEnvironment { wayland_display: wayland.map(Into::into), x11_display: Some(":0".into()), ..Default::default() };
+        assert!(super::on_wayland(&env(Some("wayland-1"))));
+        // X11, and a Wayland variable that is set but empty
+        assert!(!super::on_wayland(&env(None)));
+        assert!(!super::on_wayland(&env(Some(""))));
     }
 }
