@@ -1400,6 +1400,34 @@ pub mod syncroots {
     }
 }
 
+/// The Open / Save window's place for screen readers is Windows' UI Automation: nothing here.
+pub mod picker_uia {
+    pub enum PickerUiaCmd {
+        SetName(String),
+        Accept,
+        Cancel,
+    }
+    pub struct PickerUiaConfig {
+        pub title: String,
+        pub edit_label: String,
+        pub ok_label: String,
+        pub cancel_label: String,
+        pub initial_name: String,
+    }
+    #[derive(Clone, Copy)]
+    pub enum PickerPart {
+        Name,
+        Accept,
+        Cancel,
+    }
+    pub struct PickerUiaHandle;
+    impl PickerUiaHandle {
+        pub fn set_name(&self, _name: &str) {}
+        pub fn set_bounds(&self, _part: PickerPart, _rect: (i32, i32, i32, i32)) {}
+    }
+    pub fn attach(_hwnd: isize, _cfg: PickerUiaConfig, _on_cmd: impl Fn(PickerUiaCmd) + Send + Sync + 'static) -> Option<PickerUiaHandle> { None }
+}
+
 pub mod sysparams {
     pub fn client_area_animation() -> bool { true }
     pub fn snap_to_default_button() -> bool { false }

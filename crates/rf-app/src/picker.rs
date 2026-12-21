@@ -105,12 +105,37 @@ impl Drop for PickSession {
 /// Whether `pipe` is a dialog's pipe as the dialog DLL names it: `\\.\pipe\rustyfiles-pick-` and then only letters, digits and dashes.
 /// Anything else is not opened (a private security report: `--pick \\host\share\x` opened a file on another PC, sending it this user's
 /// credentials, and any local path could be opened).
+#[cfg(windows)]
 fn is_pick_pipe(pipe: &str) -> bool {
     const PREFIX: &str = r"\\.\pipe\rustyfiles-pick-";
     pipe.len() > PREFIX.len()
         && pipe.len() < 200
         && pipe[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
         && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Off Windows the dialog's pipe is a socket of the desktop's file chooser service, in this user's own runtime folder
+/// (`$XDG_RUNTIME_DIR/rustyfiles-pick-` and then only letters, digits and dashes): nothing else is connected to.
+#[cfg(not(windows))]
+fn is_pick_pipe(pipe: &str) -> bool {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) else { return false };
+    let path = Path::new(pipe);
+    path.parent() == Some(Path::new(&dir))
+        && path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("rustyfiles-pick-")).is_some_and(|id| {
+            !id.is_empty() && id.len() < 100 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// The pipe, open both ways.
+#[cfg(windows)]
+fn open_pipe(pipe: &str) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(pipe)
+}
+
+/// (a socket read and written as a file: the rest of the picker keeps one kind of pipe)
+#[cfg(not(windows))]
+fn open_pipe(pipe: &str) -> std::io::Result<File> {
+    Ok(File::from(std::os::fd::OwnedFd::from(std::os::unix::net::UnixStream::connect(pipe)?)))
 }
 
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
@@ -120,7 +145,7 @@ pub fn begin(pipe: String, cx: &mut App) {
         return;
     }
     let task = cx.background_spawn(async move {
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
+        let mut f = open_pipe(&pipe)?;
         let req: Request = read_msg(&mut f)?;
         Ok::<_, std::io::Error>((f, req))
     });
@@ -189,7 +214,8 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
 /// The button for it, beside the pin; only when the dialog named its app.
 fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
     use gpui_kit::assets::IconName as L;
-    if app_key(&s.req).is_empty() {
+    // (Windows' own dialog is only on Windows: elsewhere the button would only close the window)
+    if !cfg!(windows) || app_key(&s.req).is_empty() {
         return None;
     }
     let app = s.req.app.trim().trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
@@ -389,6 +415,7 @@ mod pasted_text_tests {
 
 #[cfg(test)]
 mod size_tests {
+    #[cfg(windows)]
     #[test]
     fn only_a_dialogs_pipe_is_opened() {
         assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-1234-0-0123456789abcdef0123456789abcdef"));
@@ -497,6 +524,10 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         display_id: display,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
+        // (a name of its own on Wayland and X11: a tiling window manager floats a dialog by a rule on it, and it cannot be told
+        // from a file manager window by its title, which follows the folder)
+        #[cfg(target_os = "linux")]
+        app_id: Some(format!("{}.dialog", crate::installer::window_app_id())),
         ..gpui_kit::component::TitleBar::window_options()
     };
     // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
