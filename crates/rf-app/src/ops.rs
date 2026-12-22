@@ -1700,6 +1700,13 @@ impl FolderView {
                 return;
             }
         }
+        // Not on Windows there is no OLE drag: the list's own layer starts GPUI's (`FolderView::drag_out_source`).
+        #[cfg(not(windows))]
+        {
+            self.drag_out = Some(items);
+            _cx.notify();
+        }
+        #[cfg(windows)]
         drag_paths_out(items);
     }
 }

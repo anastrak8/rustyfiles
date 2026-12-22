@@ -1987,6 +1987,8 @@ pub struct FolderView {
     /// tooltip away at the next mouse move it hears, and once the pointer is over another program's window it hears none, so the
     /// card of the last item stayed on the screen, over that program, until the pointer came back. A card whose delay was still running when the pointer left came up afterwards, the same way.
     pointer_away: bool,
+    /// Not on Windows: the files `start_drag_out` asked to drag, until the drag has begun or the button is let go (`drag_out_source`).
+    pub(crate) drag_out: Option<Vec<PathBuf>>,
     /// Rubber-band selection in list-content coordinates.
     marquee: Option<Marquee>,
     name_targets: HashMap<u32, NameTargets>,
@@ -2346,6 +2348,7 @@ impl FolderView {
             prepared_menu: None,
             prefetch_serial: 0,
             pointer_away: false,
+            drag_out: None,
             marquee: None,
             name_targets: HashMap::new(),
             marquee_at: Point::default(),
@@ -10779,9 +10782,55 @@ impl FolderView {
                         let base = self.scroll.0.borrow().base_handle.clone();
                         d.child(Scrollbar::horizontal(&base).id("list-hscrollbar").mode(scrollbar_mode()))
                     })
-                    .children(sideways),
+                    .children(sideways)
+                    .children(self.drag_out_source(cx)),
             )
             .into_any_element()
+    }
+
+    /// Not on Windows, where a drag is OLE's (`ops::drag_paths_out`): an unseen layer over the list that starts GPUI's own drag of the
+    /// files `start_drag_out` left in `drag_out`. WHY a layer: GPUI starts a drag only from an element that saw the press, and the
+    /// rows decide for themselves when a press is a drag, so the layer is always there (its click listener makes GPUI remember the
+    /// press) and has a drag to start only once the view asked for one. Inside the window the drag is one of `ExternalPaths`, which
+    /// every place that takes dropped files listens for already; when the pointer leaves the window GPUI hands the files to the
+    /// system, so they can be dropped on another program.
+    fn drag_out_source(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if cfg!(windows) {
+            return None;
+        }
+        // (the button let go before the drag began: the next press must not drag these files)
+        let forget = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if this.drag_out.take().is_some() {
+                cx.notify();
+            }
+        };
+        let layer = div()
+            .id("drag-out")
+            .absolute()
+            .inset_0()
+            .on_click(|_, _, _| {})
+            .on_mouse_up(MouseButton::Left, cx.listener(forget))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(forget));
+        let Some(paths) = self.drag_out.clone() else {
+            return Some(layer.into_any_element());
+        };
+        let name = paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let label: SharedString = if paths.len() > 1 { format!("{name} +{}", paths.len() - 1).into() } else { name.into() };
+        let me = cx.entity().downgrade();
+        Some(
+            layer
+                .on_drag(ExternalPaths(paths.into()), move |_, at: Point<Pixels>, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.drag_out = None;
+                        cx.notify();
+                    });
+                    cx.new(|_| DragOutGhost { at, label: label.clone() })
+                })
+                .external_drag_payload(|paths: &ExternalPaths, _, _| {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new(paths.paths().iter().map(|p| (p.clone(), p.is_dir())))))
+                })
+                .into_any_element(),
+        )
     }
 
     /// A click on a folder's tile on Home (Quick Access, a drive, a network place): as a folder in the list (issue 1240, as #440 did for
@@ -14598,6 +14647,34 @@ mod same_type_tests {
         assert_eq!(same_type_key("Makefile", false), Some(String::new()));
         assert_eq!(same_type_key("photos.2024", true), None, "a folder's dot is no extension");
         assert_eq!(same_type_key("archive.tar.gz", false), Some("gz".into()));
+    }
+}
+
+/// What follows the pointer while files are dragged inside the window (`FolderView::drag_out_source`): the first name, and how many
+/// more. `at`: where in the list the pointer was when the drag began, as GPUI draws the picture from the list's corner.
+struct DragOutGhost {
+    at: Point<Pixels>,
+    label: SharedString,
+}
+
+impl Render for DragOutGhost {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        div().pl(self.at.x + px(14.)).pt(self.at.y + px(14.)).child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.card_bg)
+                .border_1()
+                .border_color(p.accent)
+                .text_color(p.text)
+                .max_w(px(220.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(self.label.clone()),
+        )
     }
 }
 
